@@ -3,8 +3,9 @@ import { notFound } from "next/navigation";
 import { BackLink } from "@/components/back-link";
 import { ImageCarousel } from "@/components/image-carousel";
 import { ProductInquiry, type GrupoCompatibilidad } from "@/components/product-inquiry";
-import { getProducto } from "@/lib/catalog";
+import { getProducto, getRegionesEnvio } from "@/lib/catalog";
 import { getTienda } from "@/lib/configuracion";
+import { descripcionAutomatica, envioParaGoogle } from "@/lib/datos-google";
 import { formatCLP, imgUrl } from "@/lib/format";
 import { absoluta } from "@/lib/sitio";
 
@@ -13,13 +14,29 @@ function resumen(texto: string, max = 160) {
   return limpio.length > max ? `${limpio.slice(0, max - 1)}…` : limpio;
 }
 
+type Producto = NonNullable<Awaited<ReturnType<typeof getProducto>>>;
+
+/** La descripción escrita en el admin o, si no hay, una automática con los modelos de iPhone (para Google). */
+function descripcionGoogle(p: Producto, tienda: { nombre: string; comunaOrigen: string }, max = 160) {
+  return (
+    resumen(p.descripcion, max) ||
+    descripcionAutomatica({
+      nombre: p.nombre,
+      modelos: p.variantes.filter((v) => v.disponible).map((v) => v.variante.nombre),
+      tienda: tienda.nombre,
+      comunaOrigen: tienda.comunaOrigen,
+    })
+  );
+}
+
 export async function generateMetadata({ params }: PageProps<"/producto/[slug]">): Promise<Metadata> {
   const { slug } = await params;
   const producto = await getProducto(slug);
   if (!producto) return {};
 
-  const { nombre: storeName } = await getTienda();
-  const descripcion = resumen(producto.descripcion) || `${producto.nombre} a ${formatCLP(producto.precio)} en ${storeName}.`;
+  const tienda = await getTienda();
+  const storeName = tienda.nombre;
+  const descripcion = descripcionGoogle(producto, tienda);
   const imagen = producto.imagenes[0];
 
   return {
@@ -45,7 +62,7 @@ export default async function ProductoPage({ params, searchParams }: PageProps<"
   const producto = await getProducto(slug);
   if (!producto) notFound();
 
-  const tienda = await getTienda();
+  const [tienda, regionesEnvio] = await Promise.all([getTienda(), getRegionesEnvio()]);
   const varianteDesdeUrl = typeof v === "string" && /^\d+$/.test(v) ? Number(v) : undefined;
 
   // Agrupar variantes por modelo (ya vienen ordenadas por modelo y variante).
@@ -60,12 +77,12 @@ export default async function ProductoPage({ params, searchParams }: PageProps<"
     grupo.variantes.push({ id: pv.variante.id, nombre: pv.variante.nombre, disponible: pv.disponible });
   }
 
-  // Ficha para Google: nombre, fotos y precio del producto.
+  // Ficha para Google: nombre, descripción, fotos, precio y envío del producto.
   const datosGoogle = {
     "@context": "https://schema.org",
     "@type": "Product",
     name: producto.nombre,
-    description: resumen(producto.descripcion, 500) || undefined,
+    description: descripcionGoogle(producto, tienda, 500),
     image: producto.imagenes.map((i) => absoluta(imgUrl(i.key))),
     category: producto.categoria.nombre,
     url: absoluta(`/producto/${producto.slug}`),
@@ -77,6 +94,7 @@ export default async function ProductoPage({ params, searchParams }: PageProps<"
       itemCondition: "https://schema.org/NewCondition",
       url: absoluta(`/producto/${producto.slug}`),
       seller: { "@type": "Organization", name: tienda.nombre },
+      shippingDetails: envioParaGoogle(regionesEnvio),
     },
   };
 
