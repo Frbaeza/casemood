@@ -5,7 +5,7 @@ import { getTienda } from "@/lib/configuracion";
 import { cssPaleta, paleta } from "@/lib/tienda";
 import "./globals.css";
 
-// Todo el sitio se lee de la base de datos en cada request.
+// Cada página se arma en cada request (con la copia guardada del catálogo, ver catalogo-guardado.ts).
 export const dynamic = "force-dynamic";
 
 // Redondeada y amable, como el "case" del logo.

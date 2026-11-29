@@ -1,28 +1,14 @@
 import type { MetadataRoute } from "next";
-import { getDb } from "@/lib/db";
+import { getParaSitemap } from "@/lib/catalog";
 import { getTienda } from "@/lib/configuracion";
 import { imgUrl } from "@/lib/format";
 import { absoluta } from "@/lib/sitio";
 
-// Se arma con el catálogo vigente en cada visita de Google.
+// Se arma con el catálogo vigente (la copia guardada, sin despertar la base) en cada visita de Google.
 export const dynamic = "force-dynamic";
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-  const db = await getDb();
-  const [tienda, productos, categorias, modelos] = await Promise.all([
-    getTienda(),
-    db.producto.findMany({
-      where: { activo: true },
-      orderBy: { id: "asc" },
-      select: { slug: true, actualizadoEn: true, imagenes: { orderBy: { orden: "asc" }, take: 3, select: { key: true } } },
-    }),
-    db.categoria.findMany({ where: { productos: { some: { activo: true } } }, select: { slug: true } }),
-    db.modelo.findMany({
-      where: { activo: true },
-      orderBy: { orden: "asc" },
-      select: { slug: true, variantes: { where: { activo: true }, select: { slug: true } } },
-    }),
-  ]);
+  const [tienda, { productos, categorias, modelos }] = await Promise.all([getTienda(), getParaSitemap()]);
 
   return [
     { url: absoluta("/"), changeFrequency: "daily", priority: 1 },
@@ -40,7 +26,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       lastModified: p.actualizadoEn,
       changeFrequency: "weekly" as const,
       priority: 0.9,
-      images: p.imagenes.map((i) => absoluta(imgUrl(i.key))),
+      images: p.imagenes.map((key) => absoluta(imgUrl(key))),
     })),
     ...(tienda.mostrarDisenador ? [{ url: absoluta("/personaliza"), changeFrequency: "monthly" as const, priority: 0.5 }] : []),
     { url: absoluta("/privacidad"), changeFrequency: "yearly", priority: 0.1 },

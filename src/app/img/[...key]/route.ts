@@ -1,3 +1,4 @@
+import { esClaveInterna } from "@/lib/catalogo-guardado";
 import { getEnv } from "@/lib/env";
 
 /**
@@ -7,7 +8,8 @@ import { getEnv } from "@/lib/env";
 export async function GET(request: Request, { params }: RouteContext<"/img/[...key]">) {
   const { key } = await params;
   const objectKey = key.map(decodeURIComponent).join("/");
-  if (!objectKey || objectKey.includes("..")) {
+  // La copia del catálogo también vive en R2, pero no es una foto.
+  if (!objectKey || objectKey.includes("..") || esClaveInterna(objectKey)) {
     return new Response("No encontrada", { status: 404 });
   }
 

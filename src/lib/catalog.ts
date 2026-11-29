@@ -1,186 +1,149 @@
 import { cache } from "react";
-import type { Prisma } from "@/generated/prisma/client";
-import { getDb } from "@/lib/db";
 import { CARCASAS_DISPONIBLES } from "@/lib/carcasas-disponibles";
 import type { Orden } from "@/lib/catalog-orden";
+import { type CatalogoGuardado, getCatalogoGuardado } from "@/lib/catalogo-guardado";
 import type { RegionCotizable } from "@/lib/envios";
 
-/** Productos que se muestran en el catálogo (los inactivos están ocultos o sin stock). */
-const EN_TIENDA = { activo: true } satisfies Prisma.ProductoWhereInput;
+// Todo se lee de la copia guardada del catálogo (solo productos activos), no de la base de datos:
+// ver catalogo-guardado.ts. Las funciones conservan los mismos datos y el mismo orden que antes.
+
+type Producto = CatalogoGuardado["productos"][number];
 
 /** Datos mínimos para mostrar una tarjeta de producto. */
-const tarjetaSelect = {
-  id: true,
-  nombre: true,
-  slug: true,
-  precio: true,
-  creadoEn: true,
-  imagenes: { select: { key: true }, orderBy: { orden: "asc" }, take: 1 },
+export type ProductoTarjeta = {
+  id: number;
+  nombre: string;
+  slug: string;
+  precio: number;
+  creadoEn: Date;
+  imagenes: { key: string }[];
   // Para "Agregar" desde la tarjeta: universal (0), un solo iPhone (se agrega directo) o varios (hay que elegir).
-  _count: { select: { variantes: true } },
-  variantes: {
-    where: { disponible: true, variante: { activo: true } },
-    take: 2,
-    select: { variante: { select: { nombre: true } } },
-  },
-} satisfies Prisma.ProductoSelect;
+  _count: { variantes: number };
+  variantes: { variante: { nombre: string } }[];
+};
 
-export type ProductoTarjeta = Prisma.ProductoGetPayload<{ select: typeof tarjetaSelect }>;
+/** Índices para buscar rápido dentro de la copia (se arman una vez por request). */
+const getIndices = cache(async () => {
+  const c = await getCatalogoGuardado();
+  const variantes = new Map(c.modelos.flatMap((m) => m.variantes.map((v) => [v.id, v] as const)));
+  const categorias = new Map(c.categorias.map((cat) => [cat.id, cat]));
+  return { c, variantes, categorias };
+});
+type Indices = Awaited<ReturnType<typeof getIndices>>;
 
-function orderByDe(orden: Orden): Prisma.ProductoOrderByWithRelationInput[] {
-  switch (orden) {
-    case "precio-asc":
-      return [{ precio: "asc" }, { creadoEn: "desc" }];
-    case "precio-desc":
-      return [{ precio: "desc" }, { creadoEn: "desc" }];
-    case "nuevos":
-      return [{ creadoEn: "desc" }];
-    default:
-      return [{ destacado: "desc" }, { creadoEn: "desc" }];
-  }
+function tarjeta(p: Producto, variantes: Indices["variantes"]): ProductoTarjeta {
+  return {
+    id: p.id,
+    nombre: p.nombre,
+    slug: p.slug,
+    precio: p.precio,
+    creadoEn: new Date(p.creadoEn),
+    imagenes: p.imagenes.slice(0, 1).map((key) => ({ key })),
+    _count: { variantes: p.variantes.length },
+    variantes: p.variantes
+      .filter((pv) => pv.disponible && variantes.get(pv.varianteId)?.activo)
+      .slice(0, 2)
+      .map((pv) => ({ variante: { nombre: variantes.get(pv.varianteId)!.nombre } })),
+  };
 }
 
-/**
- * Productos que cuentan como "disponibles" para una versión: activos, marcados disponibles para esa versión y,
- * si hay categoría, de esa categoría (ej. solo carcasas).
- */
-function productosDisponibles(categoriaSlug?: string): Prisma.ProductoVarianteWhereInput {
-  return { disponible: true, producto: { ...EN_TIENDA, ...(categoriaSlug ? { categoria: { slug: categoriaSlug } } : {}) } };
+/** Mismo orden que antes en la base: destacados y más nuevos, por precio o por fecha. */
+function ordenar(lista: Producto[], orden: Orden): Producto[] {
+  const porFecha = (a: Producto, b: Producto) => b.creadoEn - a.creadoEn;
+  const comparar: (a: Producto, b: Producto) => number =
+    orden === "precio-asc"
+      ? (a, b) => a.precio - b.precio || porFecha(a, b)
+      : orden === "precio-desc"
+        ? (a, b) => b.precio - a.precio || porFecha(a, b)
+        : orden === "nuevos"
+          ? porFecha
+          : (a, b) => Number(b.destacado) - Number(a.destacado) || porFecha(a, b);
+  return [...lista].sort(comparar);
 }
 
-const selectVersion = (categoriaSlug?: string) =>
-  ({
-    id: true,
-    nombre: true,
-    slug: true,
-    _count: { select: { productos: { where: productosDisponibles(categoriaSlug) } } },
-  }) satisfies Prisma.VarianteSelect;
+/** Productos de una categoría por slug, o todos si no se indica. */
+function deCategoria(productos: Producto[], categorias: Indices["categorias"], slug?: string) {
+  return slug ? productos.filter((p) => categorias.get(p.categoriaId)?.slug === slug) : productos;
+}
+
+/** true si algún producto de la lista está disponible para esa versión. */
+const hayPara = (productos: Producto[], varianteId: number) =>
+  productos.some((p) => p.variantes.some((pv) => pv.varianteId === varianteId && pv.disponible));
 
 /**
  * Todos los modelos visibles con sus versiones visibles. Cada versión indica si tiene productos
  * disponibles (de la categoría, si se indica); las que no, se muestran como "Sin stock".
  */
 export const getModelos = cache(async (categoriaSlug?: string) => {
-  const db = await getDb();
-  const modelos = await db.modelo.findMany({
-    where: { activo: true, variantes: { some: { activo: true } } },
-    orderBy: [{ orden: "asc" }, { id: "asc" }],
-    select: {
-      id: true,
-      nombre: true,
-      slug: true,
-      variantes: { where: { activo: true }, select: selectVersion(categoriaSlug) },
-    },
-  });
-  return modelos.map((m) => ({
-    id: m.id,
-    nombre: m.nombre,
-    slug: m.slug,
-    versiones: m.variantes.length,
-    conProductos: m.variantes.filter((v) => v._count.productos > 0).length,
-  }));
+  const { c, categorias } = await getIndices();
+  const productos = deCategoria(c.productos, categorias, categoriaSlug);
+  return c.modelos
+    .filter((m) => m.activo && m.variantes.some((v) => v.activo))
+    .map((m) => {
+      const visibles = m.variantes.filter((v) => v.activo);
+      return {
+        id: m.id,
+        nombre: m.nombre,
+        slug: m.slug,
+        versiones: visibles.length,
+        conProductos: visibles.filter((v) => hayPara(productos, v.id)).length,
+      };
+    });
 });
 
 /** Modelo con todas sus versiones visibles, marcando cuáles tienen productos disponibles. */
 export const getModelo = cache(async (slug: string, categoriaSlug?: string) => {
-  const db = await getDb();
-  const modelo = await db.modelo.findFirst({
-    where: { slug, activo: true },
-    select: {
-      id: true,
-      nombre: true,
-      slug: true,
-      variantes: {
-        where: { activo: true },
-        orderBy: [{ orden: "asc" }, { id: "asc" }],
-        select: selectVersion(categoriaSlug),
-      },
-    },
-  });
+  const { c, categorias } = await getIndices();
+  const modelo = c.modelos.find((m) => m.slug === slug && m.activo);
   if (!modelo) return null;
+  const productos = deCategoria(c.productos, categorias, categoriaSlug);
   return {
-    ...modelo,
+    id: modelo.id,
+    nombre: modelo.nombre,
+    slug: modelo.slug,
     // Sin categoría siempre hay algo (productos universales), así que ninguna versión queda "Sin stock".
-    variantes: modelo.variantes.map((v) => ({
-      id: v.id,
-      nombre: v.nombre,
-      slug: v.slug,
-      disponible: !categoriaSlug || v._count.productos > 0,
-    })),
+    variantes: modelo.variantes
+      .filter((v) => v.activo)
+      .map((v) => ({ id: v.id, nombre: v.nombre, slug: v.slug, disponible: !categoriaSlug || hayPara(productos, v.id) })),
   };
 });
 
 export const getVariante = cache(async (modeloSlug: string, varianteSlug: string) => {
-  const db = await getDb();
-  return db.variante.findFirst({
-    where: { slug: varianteSlug, activo: true, modelo: { slug: modeloSlug, activo: true } },
-    select: { id: true, nombre: true, slug: true, modelo: { select: { nombre: true, slug: true } } },
-  });
+  const { c } = await getIndices();
+  const modelo = c.modelos.find((m) => m.slug === modeloSlug && m.activo);
+  const v = modelo?.variantes.find((x) => x.slug === varianteSlug && x.activo);
+  return modelo && v ? { id: v.id, nombre: v.nombre, slug: v.slug, modelo: { nombre: modelo.nombre, slug: modelo.slug } } : null;
 });
 
 /** Productos activos compatibles y disponibles para la variante, más los universales (sin variantes). */
-function whereParaVariante(varianteId: number): Prisma.ProductoWhereInput {
-  return {
-    ...EN_TIENDA,
-    OR: [{ variantes: { some: { varianteId, disponible: true } } }, { variantes: { none: {} } }],
-  };
-}
-
 export async function getProductosParaVariante(varianteId: number, categoriaSlug?: string, ordenElegido: Orden = "recomendados") {
-  const db = await getDb();
-  const base = whereParaVariante(varianteId);
+  const { c, variantes, categorias } = await getIndices();
+  const paraVariante = (p: Producto) => p.variantes.some((pv) => pv.varianteId === varianteId && pv.disponible);
+  const universal = (p: Producto) => p.variantes.length === 0;
+
   // Primero lo hecho para esta variante y después lo universal (cargadores, tazas…).
-  const buscar = async (slug?: string) => {
-    const porCategoria = slug ? { categoria: { slug } } : {};
-    const orden = orderByDe(ordenElegido);
-    const [especificos, universales] = await Promise.all([
-      db.producto.findMany({
-        where: { ...EN_TIENDA, variantes: { some: { varianteId, disponible: true } }, ...porCategoria },
-        orderBy: orden,
-        select: tarjetaSelect,
-      }),
-      db.producto.findMany({
-        where: { ...EN_TIENDA, variantes: { none: {} }, ...porCategoria },
-        orderBy: orden,
-        select: tarjetaSelect,
-      }),
-    ]);
-    if (ordenElegido === "recomendados") return [...especificos, ...universales];
+  const buscar = (slug?: string) => {
+    const lista = deCategoria(c.productos, categorias, slug);
+    const todos = [...ordenar(lista.filter(paraVariante), ordenElegido), ...ordenar(lista.filter(universal), ordenElegido)];
     // Precio o fecha: una sola lista ordenada.
-    const todos = [...especificos, ...universales];
-    return todos.sort((a, b) =>
-      ordenElegido === "precio-asc"
-        ? a.precio - b.precio
-        : ordenElegido === "precio-desc"
-          ? b.precio - a.precio
-          : b.creadoEn.getTime() - a.creadoEn.getTime(),
-    );
+    return (ordenElegido === "recomendados" ? todos : ordenar(todos, ordenElegido)).map((p) => tarjeta(p, variantes));
   };
 
-  const [filtrados, categorias] = await Promise.all([
-    buscar(categoriaSlug),
-    // Solo las categorías que tienen algo para esta variante (para los chips).
-    db.categoria.findMany({
-      where: { productos: { some: base } },
-      orderBy: [{ orden: "asc" }, { nombre: "asc" }],
-      select: { id: true, nombre: true, slug: true },
-    }),
-  ]);
+  // Solo las categorías que tienen algo para esta variante (para los chips).
+  const conAlgo = new Set(c.productos.filter((p) => paraVariante(p) || universal(p)).map((p) => p.categoriaId));
+  const lista = c.categorias.filter((cat) => conAlgo.has(cat.id)).map(({ id, nombre, slug }) => ({ id, nombre, slug }));
 
   // Filtro que no aplica a esta variante (link viejo o de otro modelo): se muestra todo.
-  const categoriaActiva = categorias.find((c) => c.slug === categoriaSlug);
-  const productos = categoriaSlug && !categoriaActiva ? await buscar() : filtrados;
-  return { productos, categorias, categoriaActiva };
+  const categoriaActiva = lista.find((cat) => cat.slug === categoriaSlug);
+  const productos = categoriaSlug && !categoriaActiva ? buscar() : buscar(categoriaSlug);
+  return { productos, categorias: lista, categoriaActiva };
 }
 
 export async function getDestacados(limite = 6) {
-  const db = await getDb();
-  return db.producto.findMany({
-    where: { ...EN_TIENDA, destacado: true },
-    orderBy: { creadoEn: "desc" },
-    take: limite,
-    select: tarjetaSelect,
-  });
+  const { c, variantes } = await getIndices();
+  return ordenar(c.productos.filter((p) => p.destacado), "nuevos")
+    .slice(0, limite)
+    .map((p) => tarjeta(p, variantes));
 }
 
 /**
@@ -188,127 +151,112 @@ export async function getDestacados(limite = 6) {
  * y si sus productos dependen del modelo de iPhone (`porModelo`, ej. Carcasas).
  */
 export const getCategoriasConProductos = cache(async () => {
-  const db = await getDb();
-  const categorias = await db.categoria.findMany({
-    where: { productos: { some: EN_TIENDA } },
-    orderBy: [{ orden: "asc" }, { nombre: "asc" }],
-    select: {
-      id: true,
-      nombre: true,
-      slug: true,
-      imagenKey: true,
-      _count: { select: { productos: { where: EN_TIENDA } } },
-      productos: {
-        where: { ...EN_TIENDA, imagenes: { some: {} } },
-        orderBy: [{ destacado: "desc" }, { creadoEn: "desc" }],
-        take: 1,
-        select: { imagenes: { orderBy: { orden: "asc" }, take: 1, select: { key: true } } },
+  const { c } = await getIndices();
+  return c.categorias.flatMap((cat) => {
+    const productos = c.productos.filter((p) => p.categoriaId === cat.id);
+    if (productos.length === 0) return [];
+    const portada = ordenar(productos.filter((p) => p.imagenes.length > 0), "recomendados")[0];
+    return [
+      {
+        id: cat.id,
+        nombre: cat.nombre,
+        slug: cat.slug,
+        cantidad: productos.length,
+        // Foto elegida en el admin; si no hay, la del producto destacado o más nuevo.
+        imagen: cat.imagenKey ?? portada?.imagenes[0],
+        porModelo: productos.some((p) => p.variantes.length > 0),
       },
-    },
+    ];
   });
-  const conModelo = await Promise.all(
-    categorias.map((c) =>
-      db.producto.count({ where: { ...EN_TIENDA, categoriaId: c.id, variantes: { some: {} } }, take: 1 }),
-    ),
-  );
-  return categorias.map((c, i) => ({
-    id: c.id,
-    nombre: c.nombre,
-    slug: c.slug,
-    cantidad: c._count.productos,
-    // Foto elegida en el admin; si no hay, la del producto destacado o más nuevo.
-    imagen: c.imagenKey ?? c.productos[0]?.imagenes[0]?.key,
-    porModelo: conModelo[i] > 0,
-  }));
 });
 
 /** Versiones de iPhone que tienen plantilla para "Diseña tu carcasa", agrupadas por modelo. */
 export const getVariantesPersonalizables = cache(async () => {
-  const db = await getDb();
-  const modelos = await db.modelo.findMany({
-    where: { activo: true },
-    orderBy: [{ orden: "asc" }, { id: "asc" }],
-    select: {
-      nombre: true,
-      slug: true,
-      variantes: {
-        where: { activo: true, slug: { in: [...CARCASAS_DISPONIBLES] } },
-        orderBy: [{ orden: "asc" }, { id: "asc" }],
-        select: { id: true, nombre: true, slug: true },
-      },
-    },
-  });
-  return modelos.filter((m) => m.variantes.length > 0);
+  const { c } = await getIndices();
+  const conPlantilla = new Set<string>(CARCASAS_DISPONIBLES);
+  return c.modelos
+    .filter((m) => m.activo)
+    .map((m) => ({
+      nombre: m.nombre,
+      slug: m.slug,
+      variantes: m.variantes.filter((v) => v.activo && conPlantilla.has(v.slug)).map(({ id, nombre, slug }) => ({ id, nombre, slug })),
+    }))
+    .filter((m) => m.variantes.length > 0);
 });
 
 export const POR_PAGINA = 48;
 
 /** Productos activos de una categoría (de cualquier modelo), o de todas si no se indica, paginados. */
 export async function getProductosDeCategoria(slug: string | undefined, pagina = 1, orden: Orden = "recomendados") {
-  const db = await getDb();
-  const where = slug ? { ...EN_TIENDA, categoria: { slug } } : EN_TIENDA;
-  const [productos, total] = await Promise.all([
-    db.producto.findMany({
-      where,
-      orderBy: orderByDe(orden),
-      skip: (pagina - 1) * POR_PAGINA,
-      take: POR_PAGINA,
-      select: tarjetaSelect,
-    }),
-    db.producto.count({ where }),
-  ]);
-  return { productos, total, paginas: Math.max(1, Math.ceil(total / POR_PAGINA)) };
+  const { c, variantes, categorias } = await getIndices();
+  const lista = ordenar(deCategoria(c.productos, categorias, slug), orden);
+  const productos = lista.slice((pagina - 1) * POR_PAGINA, pagina * POR_PAGINA).map((p) => tarjeta(p, variantes));
+  return { productos, total: lista.length, paginas: Math.max(1, Math.ceil(lista.length / POR_PAGINA)) };
 }
 
 /** Búsqueda por nombre (todas las palabras). Incluye la categoría para filtrar con chips. */
 export async function buscarProductos(texto: string, orden: Orden = "recomendados") {
-  const db = await getDb();
-  const palabras = texto.trim().split(/\s+/).filter(Boolean).slice(0, 5);
+  const { c, variantes, categorias } = await getIndices();
+  const palabras = texto.trim().toLocaleLowerCase("es-CL").split(/\s+/).filter(Boolean).slice(0, 5);
   if (palabras.length === 0) return [];
-  return db.producto.findMany({
-    where: {
-      ...EN_TIENDA,
-      AND: palabras.map((p) => ({ nombre: { contains: p, mode: "insensitive" as const } })),
-    },
-    orderBy: orderByDe(orden),
-    take: 60,
-    select: { ...tarjetaSelect, categoria: { select: { slug: true } } },
+  const encontrados = c.productos.filter((p) => {
+    const nombre = p.nombre.toLocaleLowerCase("es-CL");
+    return palabras.every((w) => nombre.includes(w));
   });
+  return ordenar(encontrados, orden)
+    .slice(0, 60)
+    .map((p) => ({ ...tarjeta(p, variantes), categoria: { slug: categorias.get(p.categoriaId)?.slug ?? "" } }));
 }
 
 export const getProducto = cache(async (slug: string) => {
-  const db = await getDb();
-  return db.producto.findFirst({
-    where: { slug, activo: true },
-    select: {
-      id: true,
-      nombre: true,
-      slug: true,
-      descripcion: true,
-      precio: true,
-      categoria: { select: { nombre: true, slug: true } },
-      imagenes: { orderBy: { orden: "asc" }, select: { key: true } },
-      variantes: {
-        where: { variante: { activo: true, modelo: { activo: true } } },
-        orderBy: [{ variante: { modelo: { orden: "asc" } } }, { variante: { orden: "asc" } }],
-        select: {
-          disponible: true,
-          variante: { select: { id: true, nombre: true, modelo: { select: { id: true, nombre: true } } } },
-        },
-      },
-    },
-  });
+  const { c, categorias } = await getIndices();
+  const p = c.productos.find((x) => x.slug === slug);
+  if (!p) return null;
+  const categoria = categorias.get(p.categoriaId);
+  return {
+    id: p.id,
+    nombre: p.nombre,
+    slug: p.slug,
+    descripcion: p.descripcion,
+    precio: p.precio,
+    categoria: { nombre: categoria?.nombre ?? "", slug: categoria?.slug ?? "" },
+    imagenes: p.imagenes.map((key) => ({ key })),
+    // Versiones visibles (de modelos visibles), en el orden de los modelos y sus versiones.
+    variantes: c.modelos.flatMap((m) =>
+      m.activo
+        ? m.variantes.flatMap((v) => {
+            const pv = v.activo ? p.variantes.find((x) => x.varianteId === v.id) : undefined;
+            return pv ? [{ disponible: pv.disponible, variante: { id: v.id, nombre: v.nombre, modelo: { id: m.id, nombre: m.nombre } } }] : [];
+          })
+        : [],
+    ),
+  };
 });
+
+/** Productos activos por id (para revisar el pedido con precios, nombres y fotos vigentes). */
+export async function getProductosPorId(ids: number[]) {
+  const { c } = await getIndices();
+  const buscados = new Set(ids);
+  return c.productos.filter((p) => buscados.has(p.id));
+}
+
+/** Lo que lista el sitemap: productos activos, categorías con productos y modelos visibles. */
+export async function getParaSitemap() {
+  const { c } = await getIndices();
+  const conProductos = new Set(c.productos.map((p) => p.categoriaId));
+  return {
+    productos: c.productos.map((p) => ({ slug: p.slug, actualizadoEn: new Date(p.actualizadoEn), imagenes: p.imagenes.slice(0, 3) })),
+    categorias: c.categorias.filter((cat) => conProductos.has(cat.id)).map((cat) => ({ slug: cat.slug })),
+    modelos: c.modelos
+      .filter((m) => m.activo)
+      .map((m) => ({ slug: m.slug, variantes: m.variantes.filter((v) => v.activo).map((v) => ({ slug: v.slug })) })),
+  };
+}
 
 /** Regiones con su tarifa de envío (para el cotizador del footer). Solo las que tienen zona asignada. */
 export const getRegionesEnvio = cache(async (): Promise<RegionCotizable[]> => {
-  const db = await getDb();
-  const regiones = await db.regionEnvio.findMany({
-    where: { zonaId: { not: null } },
-    orderBy: [{ orden: "asc" }, { nombre: "asc" }],
-    select: { id: true, nombre: true, zona: true },
-  });
-  return regiones.flatMap((r) =>
+  const { c } = await getIndices();
+  return c.regiones.flatMap((r) =>
     r.zona
       ? [
           {
